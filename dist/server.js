@@ -8,7 +8,7 @@ const index_1 = require("./index");
 const dotenv_1 = __importDefault(require("dotenv"));
 dotenv_1.default.config();
 const app = (0, express_1.default)();
-const port = process.env.PORT || 8080;
+const port = process.env.PORT || 3000;
 app.get('/health', (req, res) => {
     res.status(200).send('OK');
 });
