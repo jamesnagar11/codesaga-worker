@@ -14,47 +14,39 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.startWorker = startWorker;
 const redis_1 = require("redis");
-const socket_io_client_1 = require("socket.io-client");
 const path_1 = __importDefault(require("path"));
 const fs_1 = require("fs");
 const child_process_1 = require("child_process");
 const dotenv_1 = __importDefault(require("dotenv"));
 dotenv_1.default.config();
-let reconnectTimeout = null;
+// ─── Redis client for brPop (blocking reads) ───────────────────────────────
 const client = (0, redis_1.createClient)({
     url: process.env.REDIS_URL,
     socket: {
         reconnectStrategy: retries => {
-            if (retries > 5)
-                return new Error('Too many retries but server still not being able to connect to server');
-            return Math.min(retries * 50, 500);
+            if (retries > 10)
+                return new Error('Too many Redis reconnect retries');
+            return Math.min(retries * 100, 2000);
         }
     }
 });
-client.on('error', (err) => {
-    console.error('Redis Client Error:', err);
-    if (!reconnectTimeout) {
-        reconnectTimeout = setTimeout(() => __awaiter(void 0, void 0, void 0, function* () {
-            reconnectTimeout = null;
-            if (!client.isOpen && !client.isReady) {
-                try {
-                    yield connectRedis();
-                }
-                catch (error) {
-                    console.log("Throttled Redis reconnection failed:", error);
-                }
-            }
-        }), 3000);
+// ─── Separate Redis client for PUBLISH (pub/sub clients cannot mix commands) ─
+const publisher = (0, redis_1.createClient)({
+    url: process.env.REDIS_URL,
+    socket: {
+        reconnectStrategy: retries => {
+            if (retries > 10)
+                return new Error('Too many Redis reconnect retries (publisher)');
+            return Math.min(retries * 100, 2000);
+        }
     }
 });
-setInterval(() => {
-    client.ping().catch(console.error);
-}, 60000);
-const socket = (0, socket_io_client_1.io)(`${process.env.SOCKET_URL}`, {
-    transports: ['websocket', 'polling'],
-    withCredentials: true
-});
-let map = new Map();
+client.on('error', (err) => console.error('[Worker] Redis client error:', err));
+publisher.on('error', (err) => console.error('[Worker] Redis publisher error:', err));
+// Keep connections alive
+setInterval(() => { client.ping().catch(console.error); }, 60000);
+setInterval(() => { publisher.ping().catch(console.error); }, 60000);
+const map = new Map();
 map.set('two-sum', 'TwoSum');
 map.set('add-two-numbers', 'AddTwoNumbers');
 map.set('longest-common-prefix', 'LongestCommonPrefix');
@@ -69,18 +61,18 @@ map.set('longest-palindromic-substring', 'LongestPalindromicSubstring');
 let fdPath = '';
 function connectRedis() {
     return __awaiter(this, void 0, void 0, function* () {
-        if (client.isOpen || client.isReady) {
-            console.log("Redis client already connected or connecting...");
+        if (client.isOpen || client.isReady)
             return;
-        }
-        try {
-            yield client.connect();
-            console.log("Connected to Redis server");
-        }
-        catch (error) {
-            console.log("Error connecting to Redis: " + error);
-            throw error;
-        }
+        yield client.connect();
+        console.log('[Worker] Connected to Redis (consumer)');
+    });
+}
+function connectPublisher() {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (publisher.isOpen || publisher.isReady)
+            return;
+        yield publisher.connect();
+        console.log('[Worker] Connected to Redis (publisher)');
     });
 }
 const executeCommand = (command, possibleError) => {
@@ -105,49 +97,46 @@ const executeWithTimeout = (command, timeout) => {
 };
 function copyStringToFile(subfolder, fileName, content) {
     return __awaiter(this, void 0, void 0, function* () {
-        try {
-            const dirPath = path_1.default.join(__dirname, subfolder);
-            const filePath = path_1.default.join(dirPath, fileName);
-            yield fs_1.promises.writeFile(filePath, content, 'utf8');
-        }
-        catch (error) {
-            console.log('Error writing to file');
-            throw error;
-        }
+        const dirPath = path_1.default.join(__dirname, subfolder);
+        const filePath = path_1.default.join(dirPath, fileName);
+        yield fs_1.promises.writeFile(filePath, content, 'utf8');
+    });
+}
+/**
+ * Publish result to Redis Pub/Sub channel 'workerResults'.
+ * The socket server subscribes to this channel and forwards to the browser.
+ */
+function publishResult(result) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const payload = JSON.stringify(result);
+        console.log('[Worker] Publishing result to workerResults channel:', JSON.stringify(result).slice(0, 120));
+        yield publisher.publish('workerResults', payload);
     });
 }
 function startWorker() {
     return __awaiter(this, void 0, void 0, function* () {
         try {
-            socket.on('connect', () => {
-                console.log('worker connected with id : ', socket.id);
-            });
             yield connectRedis();
+            yield connectPublisher();
             while (true) {
-                console.log('Waiting for new code...');
+                console.log('[Worker] Waiting for new code...');
                 const res = yield client.brPop('submissions', 0);
-                if (!res) {
+                if (!res)
                     continue;
-                }
                 const obj = JSON.parse(res.element);
+                console.log(`[Worker] Job received — lang: ${obj.language}, socketId: ${obj.socketId}`);
                 const language = obj.language;
                 let code = obj.code;
                 let subfolder = '';
                 let fileName = '';
                 if (language === 'java') {
-                    let headerFile = `import java.util.*;
-    `;
-                    code = headerFile + code;
+                    code = `import java.util.*;\n` + code;
                     fdPath = path_1.default.resolve(__dirname, '../JavaFd');
                     subfolder = '../JavaFd';
                     fileName = 'Solution.java';
                 }
                 else if (language === 'cpp') {
-                    let headerFile = `#include <bits/stdc++.h>
-#include "ListNode.h"
-using namespace std;
-`;
-                    code = headerFile + code;
+                    code = `#include <bits/stdc++.h>\n#include "ListNode.h"\nusing namespace std;\n` + code;
                     fdPath = path_1.default.resolve(__dirname, '../CppFd');
                     subfolder = '../CppFd';
                     fileName = 'Solution.cpp';
@@ -158,63 +147,67 @@ using namespace std;
                     fileName = 'Solution.py';
                 }
                 else {
-                    console.log('Unsupported Language');
+                    console.log('[Worker] Unsupported language:', language);
                     continue;
                 }
                 yield copyStringToFile(subfolder, fileName, code);
+                const baseResult = {
+                    language,
+                    code: obj.code,
+                    socketId: obj.socketId,
+                    problemTitle: obj.problemTitle,
+                    runnerType: obj.runnerType,
+                    submissionTime: obj.submissionTime,
+                    userId: obj.userId,
+                    problemURL: obj.problemURL,
+                    difficulty: obj.difficulty,
+                    topics: obj.topics,
+                };
                 let status = 'Not started';
                 try {
                     if (language === 'java') {
                         yield executeCommand(`javac -sourcepath ${fdPath} -d ${fdPath} ${fdPath}/${map.get(obj.problemTitle)}.java`, 'Compilation Error');
                         const runOutput = yield executeWithTimeout(`java -cp ${fdPath} ${map.get(obj.problemTitle)}`, 3500);
-                        console.log(runOutput.stdout);
+                        console.log('[Worker] stdout:', runOutput.stdout);
                         status = runOutput.stdout;
                         if (runOutput.stderr) {
-                            console.log('Runtime Error : ', runOutput.stderr);
-                            socket.emit('workerCallback', { status: runOutput.stderr, language: language, code: obj.code, socketId: obj.socketId, problemTitle: obj.problemTitle, runnerType: obj.runnerType, submissionTime: obj.submissionTime, userId: obj.userId, problemURL: obj.problemURL, difficulty: obj.difficulty, topics: obj.topics });
+                            yield publishResult(Object.assign(Object.assign({}, baseResult), { status: runOutput.stderr }));
                             continue;
                         }
                     }
                     else if (language === 'cpp') {
                         yield executeCommand(`g++ -o ${fdPath}/${map.get(obj.problemTitle)} ${fdPath}/${map.get(obj.problemTitle)}.cpp`, 'Compilation Error');
                         const runOutput = yield executeWithTimeout(`${fdPath}/${map.get(obj.problemTitle)}`, 3500);
-                        console.log(runOutput.stdout);
+                        console.log('[Worker] stdout:', runOutput.stdout);
                         status = runOutput.stdout;
                         if (runOutput.stderr) {
-                            console.log('Runtime Error : ', runOutput.stderr);
-                            socket.emit('workerCallback', { status: runOutput.stderr, language: language, code: obj.code, socketId: obj.socketId, problemTitle: obj.problemTitle, runnerType: obj.runnerType, submissionTime: obj.submissionTime, userId: obj.userId, problemURL: obj.problemURL, difficulty: obj.difficulty, topics: obj.topics });
+                            yield publishResult(Object.assign(Object.assign({}, baseResult), { status: runOutput.stderr }));
                             continue;
                         }
                     }
                     else if (language === 'python') {
-                        // PYTHONPATH=../PythonFd python3 ../PythonFd/TwoSum.py
                         const runOutput = yield executeWithTimeout(`PYTHONPATH=${fdPath} python3 ${fdPath}/${map.get(obj.problemTitle)}.py`, 3500);
-                        console.log(runOutput.stdout);
+                        console.log('[Worker] stdout:', runOutput.stdout);
                         status = runOutput.stdout;
                         if (runOutput.stderr) {
-                            console.log('Runtime Error : ', runOutput.stderr);
-                            socket.emit('workerCallback', { status: runOutput.stderr, language: language, code: obj.code, socketId: obj.socketId, problemTitle: obj.problemTitle, runnerType: obj.runnerType, submissionTime: obj.submissionTime, userId: obj.userId, problemURL: obj.problemURL, difficulty: obj.difficulty, topics: obj.topics });
+                            yield publishResult(Object.assign(Object.assign({}, baseResult), { status: runOutput.stderr }));
                             continue;
                         }
                     }
                 }
                 catch (error) {
-                    if (error && error.message && error.message === 'TLE') {
-                        console.log('TLE');
-                        socket.emit('workerCallback', { status: 'TLE', language: language, code: obj.code, socketId: obj.socketId, problemTitle: obj.problemTitle, runnerType: obj.runnerType, submissionTime: obj.submissionTime, userId: obj.userId, problemURL: obj.problemURL, difficulty: obj.difficulty, topics: obj.topics });
-                        continue;
-                    }
-                    else {
-                        console.log(error);
-                        socket.emit('workerCallback', { status: error, language: language, code: obj.code, socketId: obj.socketId, problemTitle: obj.problemTitle, runnerType: obj.runnerType, submissionTime: obj.submissionTime, userId: obj.userId, problemURL: obj.problemURL, difficulty: obj.difficulty, topics: obj.topics });
-                        continue;
-                    }
+                    const errStatus = ((error === null || error === void 0 ? void 0 : error.message) === 'TLE') ? 'TLE' : String(error);
+                    console.log('[Worker] Execution error:', errStatus);
+                    yield publishResult(Object.assign(Object.assign({}, baseResult), { status: errStatus }));
+                    continue;
                 }
-                socket.emit('workerCallback', { status: status, language: language, code: obj.code, socketId: obj.socketId, problemTitle: obj.problemTitle, runnerType: obj.runnerType, submissionTime: obj.submissionTime, userId: obj.userId, problemURL: obj.problemURL, difficulty: obj.difficulty, topics: obj.topics });
+                console.log(`[Worker] Done — status: "${status}", sending to socketId: ${obj.socketId}`);
+                yield publishResult(Object.assign(Object.assign({}, baseResult), { status }));
             }
         }
         catch (error) {
-            console.log("Error starting worker: " + error);
+            console.log('[Worker] Fatal error:', error);
         }
     });
 }
+startWorker();
